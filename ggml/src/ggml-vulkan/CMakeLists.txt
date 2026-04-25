@@ -38,7 +38,17 @@ function(test_shader_extension_support EXTENSION_NAME TEST_SHADER_FILE RESULT_VA
     )
 
     if (${glslc_error} MATCHES ".*extension not supported: ${EXTENSION_NAME}.*")
-        message(STATUS "${EXTENSION_NAME} not supported by glslc")
+        message(WARNING
+            "${EXTENSION_NAME} is NOT supported by your glslc "
+            "(${Vulkan_GLSLC_EXECUTABLE}).\n"
+            "  This silently disables ${RESULT_VARIABLE} at build time, "
+            "so the corresponding accelerated paths are #if'd out of "
+            "ggml-vulkan even when the GPU driver and hardware support "
+            "the extension at runtime.\n"
+            "  To fix: install a newer shaderc/glslc (e.g. from the LunarG "
+            "Vulkan SDK at https://vulkan.lunarg.com or build "
+            "https://github.com/google/shaderc HEAD) and re-run cmake "
+            "with -DVulkan_GLSLC_EXECUTABLE=/path/to/new/glslc.")
         set(${RESULT_VARIABLE} OFF PARENT_SCOPE)
     else()
         message(STATUS "${EXTENSION_NAME} supported by glslc")
