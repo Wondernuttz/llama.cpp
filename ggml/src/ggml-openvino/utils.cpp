@@ -359,7 +359,7 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, std::shared_ptr<o
         return 256;
     };
 
-    static std::string device = "NPU";
+    const auto & device = r_ctx->device;
     static auto is_static = true;
     static auto stateful = false;
     static auto prefill_chunk_size = get_prefill_chunk_size();
@@ -714,6 +714,13 @@ ov::Tensor get_ov_input_tensor_static_decode(std::shared_ptr<GgmlOvDecoder> ggml
 
     if (GgmlOvDecoder::is_inp_mask(ggml_tensor, op)) {
         size_t context_size = ggml_decoder->get_ctx_size();
+        // FA masks are f16; match the compiled port type
+        if (ggml_tensor->type == GGML_TYPE_F16) {
+            auto padded_data = pad_input<ov::float16>(ggml_tensor, 1, context_size, ov::float16(-INFINITY));
+            ov::Tensor input_tensor(ov::element::f16, ov::Shape{1, 1, 1, context_size});
+            std::copy(padded_data.begin(), padded_data.begin() + context_size, input_tensor.data<ov::float16>());
+            return input_tensor;
+        }
         std::vector<float> padded_data = pad_input<float>(ggml_tensor, 1, context_size, -INFINITY);
         ov::Tensor input_tensor(ov::element::f32, ov::Shape{1, 1, 1, context_size});
         auto * data_ptr = input_tensor.data<float>();
@@ -782,9 +789,22 @@ ov::Tensor get_ov_input_tensor_static_prefill(std::shared_ptr<GgmlOvDecoder> ggm
     if (GgmlOvDecoder::is_inp_mask(ggml_tensor, op)) {
         size_t cols = ggml_tensor->ne[0];
         size_t rows = ggml_tensor->ne[1];
-        float * ggml_data = (float *) ggml_tensor->data + chunk_index * chunk_size * cols;
         size_t chunk_valid_rows = std::min(chunk_size, rows - chunk_index * chunk_size);
         size_t context_size = ggml_decoder->get_ctx_size();
+        // FA masks are f16; match the compiled port type
+        if (ggml_tensor->type == GGML_TYPE_F16) {
+            const ov::float16 * ggml_data = (const ov::float16 *) ggml_tensor->data + chunk_index * chunk_size * cols;
+            auto padded_data = pad_input<ov::float16>(ggml_data, chunk_valid_rows, cols, chunk_size, context_size,
+                                                      ov::float16(-INFINITY));
+            for (size_t i = 0; i < chunk_size; ++i) {
+                padded_data[i * context_size + std::min(i, context_size - 1)] = ov::float16(0.0f);
+            }
+            ov::Tensor input_tensor(ov::element::f16, ov::Shape{1, 1, chunk_size, context_size});
+            std::copy(padded_data.begin(), padded_data.begin() + chunk_size * context_size,
+                      input_tensor.data<ov::float16>());
+            return input_tensor;
+        }
+        float * ggml_data = (float *) ggml_tensor->data + chunk_index * chunk_size * cols;
         std::vector<float> padded_data =
             pad_input<float>(ggml_data, chunk_valid_rows, cols, chunk_size, context_size, -INFINITY);
         set_zero_diagonal(padded_data, chunk_size, context_size);

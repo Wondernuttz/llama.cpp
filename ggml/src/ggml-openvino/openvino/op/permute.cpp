@@ -59,7 +59,9 @@ OutputVector translate_permute(const NodeContext & context) {
 
         Output<Node> attention_size;
         if (!context.has_input("attention_size")) {
-            attention_size = ov::op::v0::Constant::create(ov::element::i64, {1}, {output_shape[2]});
+            // static mode attends over the full padded cache; the mask -infs the unwritten tail
+            int64_t att_len = context.is_static() ? ctx_per_seq : (int64_t) output_shape[2];
+            attention_size = ov::op::v0::Constant::create(ov::element::i64, {1}, {att_len});
         } else if (op_case == 2) {
             attention_size = context.get_input("attention_size");
         } else {

@@ -442,9 +442,12 @@ void GgmlOvDecoder::add_extra_inputs() {
         }
     };
 
-    create_1d_input("attention_size", m_compute_params.attention_size);
+    // static graphs must bake ctx-wide attention: masks are padded to ctx and shapes never change
+    int64_t att = m_is_static ? (int64_t) m_model_params.ctx_per_seq : m_compute_params.attention_size;
+    create_1d_input("attention_size", att);
     if (m_compute_params.attention_size_swa != -1) {
-        create_1d_input("attention_size_swa", m_compute_params.attention_size_swa);
+        int64_t att_swa = m_is_static ? (int64_t) m_model_params.ctx_per_seq_swa : m_compute_params.attention_size_swa;
+        create_1d_input("attention_size_swa", att_swa);
     }
     create_1d_input("n_seq_active", m_compute_params.n_seq_active);
     create_1d_input("seq_active_start", m_compute_params.seq_active_start);
