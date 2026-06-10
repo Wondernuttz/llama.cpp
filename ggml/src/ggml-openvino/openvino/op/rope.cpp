@@ -82,6 +82,12 @@ OutputVector translate_rope(const NodeContext & context) {
         }
     }
 
+    // rank-3 data x rank-4 sin/cos mixed-rank eltwise hangs intel_gpu's ref kernel; normalize to rank 4
+    if (data_node->get_output_partial_shape(0).rank().get_length() == 3) {
+        data_node = std::make_shared<ov::op::v0::Unsqueeze>(
+            data_node, ov::op::v0::Constant::create(ov::element::i64, {1}, {0}));
+    }
+
     if (mode == TYPE_NORMAL) {
         auto neg_one = ov::op::v0::Constant::create(ov::element::i64, {1}, {-1});
         auto zero = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
@@ -90,7 +96,7 @@ OutputVector translate_rope(const NodeContext & context) {
         auto end = ov::op::v0::Constant::create(ov::element::i64, {1}, {output_shape[3]});
         Output<Node> even_slice;
         Output<Node> odd_slice;
-        int32_t unsqueeze_dim = context.is_stateful() ? 3 : 4;
+        int32_t unsqueeze_dim = 4;
         even_slice = std::make_shared<ov::op::v8::Slice>(data_node, zero, end, two, neg_one);
         odd_slice = std::make_shared<ov::op::v8::Slice>(data_node, one, end, two, neg_one);
 
