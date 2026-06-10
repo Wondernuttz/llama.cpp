@@ -61,6 +61,8 @@ struct ggml_backend_openvino_buffer_context {
     void * data;
     size_t size;
     bool is_remote;
+    // Wraps an externally-owned pointer (llama.cpp mmap); never freed or written by us
+    bool is_external = false;
 
     // Wrapping of the buffer
     std::shared_ptr<ov::Tensor> ov_buffer;
@@ -114,6 +116,21 @@ struct ggml_backend_openvino_buffer_context {
         }
     }
 
+    // Wrap an externally-owned host pointer (llama.cpp mmap); no allocation, no memset, no free
+    ggml_backend_openvino_buffer_context(int device, void * ptr, size_t size) :
+        device(device),
+        name(std::string(GGML_OPENVINO_NAME) + std::to_string(device)),
+        id([]() {
+            static std::atomic<size_t> next_id{1};
+            return next_id.fetch_add(1);
+        }()),
+        data(ptr),
+        size(size),
+        is_remote(false),
+        is_external(true) {
+        ov_buffer = std::make_shared<ov::Tensor>(ov::element::u8, ov::Shape{size}, ptr);
+    }
+
     ~ggml_backend_openvino_buffer_context() {
         // Clean up all tensor extras
         // GGML_LOG_DEBUG("Deleting OpenVINO buffer context #%zu for device %d, size %zu MB\n", id, device,
@@ -122,7 +139,7 @@ struct ggml_backend_openvino_buffer_context {
             delete pair.second;
         }
         tensor_extras.clear();
-        if (!is_remote && data != nullptr) {
+        if (!is_remote && !is_external && data != nullptr) {
             ggml_aligned_free(data, size);
         }
     }
@@ -391,6 +408,11 @@ static bool ggml_backend_openvino_buffer_cpy_tensor(ggml_backend_buffer_t buffer
 static void ggml_backend_openvino_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     ggml_backend_openvino_buffer_context * ctx = (ggml_backend_openvino_buffer_context *) buffer->context;
     GGML_ASSERT(ctx->data != nullptr);
+    if (ctx->is_external) {
+        // never write the mmap'd model file (MAP_PRIVATE COW would balloon anon RAM)
+        GGML_LOG_WARN("%s: ignoring clear of external (mmap) buffer\n", __func__);
+        return;
+    }
     if (ctx->is_remote) {
         cl_command_queue queue = ggml_openvino_get_cl_queue();
         auto mem_fill_fn = ggml_openvino_get_clEnqueueMemFillINTEL();
@@ -567,6 +589,53 @@ GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_openvino_host_buffer_ty
     return &buffer_types[device];
 }
 
+static size_t ggml_backend_openvino_external_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft,
+                                                                        const ggml_tensor * tensor) {
+    GGML_UNUSED(buft);
+    // external (mmap) buffers hold raw GGUF data only; extraction output is self-allocated
+    return ggml_nbytes(tensor);
+}
+
+// Same as the regular buffer type (shared get_name keeps buft_is_openvino true) but without
+// the inflated quantized alloc size, matching the raw file layout of mmap'd regions.
+static const ggml_backend_buffer_type_i ggml_backend_openvino_external_buffer_type_interface = {
+    /* .get_name         = */ ggml_backend_openvino_buffer_type_get_name,
+    /* .alloc_buffer     = */ ggml_backend_openvino_buffer_type_alloc_buffer,
+    /* .get_alignment    = */ ggml_backend_openvino_buffer_type_get_alignment,
+    /* .get_max_size     = */ ggml_backend_openvino_buffer_type_get_max_size,
+    /* .get_alloc_size   = */ ggml_backend_openvino_external_buffer_type_get_alloc_size,
+    /* .is_host          = */ nullptr,
+};
+
+static ggml_backend_buffer_type_t ggml_backend_openvino_external_buffer_type(int device) {
+    GGML_ASSERT(device >= 0 && device < ggml_backend_openvino_get_device_count());
+
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+
+    static std::vector<ggml_backend_buffer_type> buffer_types;
+    static std::vector<ggml_backend_openvino_buffer_type_context> buffer_type_contexts;
+
+    if (buffer_types.empty()) {
+        int device_count = ggml_backend_openvino_get_device_count();
+        buffer_types.resize(device_count);
+        buffer_type_contexts.resize(device_count);
+
+        for (int i = 0; i < device_count; i++) {
+            buffer_type_contexts[i].device = i;
+            buffer_type_contexts[i].name = std::string(GGML_OPENVINO_NAME) + std::to_string(i);
+
+            buffer_types[i] = ggml_backend_buffer_type{
+                /* .iface   = */ ggml_backend_openvino_external_buffer_type_interface,
+                /* .device  = */ ggml_backend_reg_dev_get(ggml_backend_openvino_reg(), i),
+                /* .context = */ &buffer_type_contexts[i],
+            };
+        }
+    }
+
+    return &buffer_types[device];
+}
+
 bool ggml_backend_buffer_is_openvino(ggml_backend_buffer_t buffer) {
     return buffer->iface.free_buffer == ggml_backend_openvino_buffer_free_buffer;
 }
@@ -577,6 +646,14 @@ size_t ggml_backend_openvino_buffer_get_ctx_id(ggml_backend_buffer_t buffer) {
     }
     ggml_backend_openvino_buffer_context * ctx = (ggml_backend_openvino_buffer_context *) buffer->context;
     return ctx->id;
+}
+
+bool ggml_backend_openvino_buffer_is_external(ggml_backend_buffer_t buffer) {
+    if (!ggml_backend_buffer_is_openvino(buffer)) {
+        return false;
+    }
+    ggml_backend_openvino_buffer_context * ctx = (ggml_backend_openvino_buffer_context *) buffer->context;
+    return ctx->is_external;
 }
 
 void ggml_openvino_buffer_register_extra(ggml_tensor * tensor, ggml_openvino_extra_base * extra) {
@@ -752,7 +829,7 @@ static void ggml_backend_openvino_device_get_props(ggml_backend_dev_t dev, ggml_
     props->caps = {
         /* .async                 = */ false,
         /* .host_buffer           = */ false,
-        /* .buffer_from_host_ptr  = */ false,
+        /* .buffer_from_host_ptr  = */ true,
         /* .events                = */ false,
     };
 }
@@ -771,6 +848,18 @@ static ggml_backend_buffer_type_t ggml_backend_openvino_device_get_buffer_type(g
 static ggml_backend_buffer_type_t ggml_backend_openvino_device_get_host_buffer_type(ggml_backend_dev_t dev) {
     ggml_backend_openvino_device_context * ctx = (ggml_backend_openvino_device_context *) dev->context;
     return ggml_backend_openvino_host_buffer_type(ctx->device);
+}
+
+// Wrap llama.cpp's mmap'd weight region; raw weights stay file-backed instead of copied to anon RAM
+static ggml_backend_buffer_t ggml_backend_openvino_device_buffer_from_host_ptr(ggml_backend_dev_t dev,
+                                                                               void * ptr,
+                                                                               size_t size,
+                                                                               size_t max_tensor_size) {
+    GGML_UNUSED(max_tensor_size);
+    ggml_backend_openvino_device_context * ctx = (ggml_backend_openvino_device_context *) dev->context;
+    auto * buf_ctx = new ggml_backend_openvino_buffer_context(ctx->device, ptr, size);
+    return ggml_backend_buffer_init(ggml_backend_openvino_external_buffer_type(ctx->device),
+                                    ggml_backend_openvino_buffer_interface, buf_ctx, size);
 }
 
 static bool has_view_op_input(const ggml_tensor * op) {
@@ -1052,7 +1141,7 @@ static const struct ggml_backend_device_i ggml_backend_openvino_device_interface
     /* .init_backend         = */ ggml_backend_openvino_device_init,
     /* .get_buffer_type      = */ ggml_backend_openvino_device_get_buffer_type,
     /* .get_host_buffer_type = */ ggml_backend_openvino_device_get_host_buffer_type,
-    /* .buffer_from_host_ptr = */ NULL,
+    /* .buffer_from_host_ptr = */ ggml_backend_openvino_device_buffer_from_host_ptr,
     /* .supports_op          = */ ggml_backend_openvino_device_supports_op,
     /* .supports_buft        = */ ggml_backend_openvino_device_supports_buft,
     /* .offload_op           = */ NULL,

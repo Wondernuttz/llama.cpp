@@ -682,7 +682,8 @@ std::shared_ptr<ov::Node> GgmlOvDecoder::create_weight_node(ggml_tensor * tensor
     OvWeight ov_weight;
     if (ggml_is_quantized(tensor->type)) {
         auto use_bias = naive;
-        if (is_ov_buffer) {
+        // external (mmap) buffers have no in-place extraction room and must never be written
+        if (is_ov_buffer && !ggml_backend_openvino_buffer_is_external(tensor->buffer)) {
             // For quantized weights, copy raw data to a temp buffer first because
             // process_weight_tensor reads from data and writes extracted results
             // (weights/scales/zp) to output_base_ptr — they would overlap if both
