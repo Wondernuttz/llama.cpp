@@ -36,9 +36,48 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 
+// llama.cpp names every attention mask "attn_inp_kq_mask"; with iSWA models two distinct
+// mask tensors collide in the name-keyed tensor map. Rename the SWA group's mask so each
+// FLASH_ATTN_EXT node binds its own mask and swa classification works downstream.
+static void ggml_openvino_disambiguate_masks(ggml_cgraph * cgraph) {
+    ggml_tensor * masks[2] = {nullptr, nullptr};
+    int64_t cap[2] = {0, 0};
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        auto * node = cgraph->nodes[i];
+        if (node->op != GGML_OP_FLASH_ATTN_EXT) {
+            continue;
+        }
+        auto * mask = node->src[3];
+        auto * kperm = node->src[1];
+        if (kperm->op == GGML_OP_CPY) {
+            kperm = kperm->src[0];
+        }
+        if (kperm->op != GGML_OP_PERMUTE || kperm->src[0]->op != GGML_OP_VIEW) {
+            continue;
+        }
+        auto * cache = kperm->src[0]->src[0];
+        if (masks[0] == nullptr || masks[0] == mask) {
+            masks[0] = mask;
+            cap[0] = cache->ne[1];
+        } else if (masks[1] == nullptr || masks[1] == mask) {
+            masks[1] = mask;
+            cap[1] = cache->ne[1];
+        }
+    }
+    if (masks[0] && masks[1] && masks[0] != masks[1] && strcmp(masks[0]->name, masks[1]->name) == 0) {
+        // smaller cache capacity = SWA group; if equal, suffix the second for uniqueness
+        ggml_tensor * swa = cap[1] <= cap[0] ? masks[1] : masks[0];
+        if (strstr(swa->name, "_swa") == nullptr) {
+            strncat(swa->name, "_swa", GGML_MAX_NAME - strlen(swa->name) - 1);
+        }
+    }
+}
+
 enum ggml_status ov_graph_compute(ggml_cgraph * cgraph, ggml_backend_t backend) {
     ggml_backend_openvino_context * ctx = (ggml_backend_openvino_context *) backend->context;
     try {
+        ggml_openvino_disambiguate_masks(cgraph);
+
         if (getenv("GGML_OPENVINO_DUMP_CGRAPH")) {
             std::string filename = "cgraph_ov.txt";
             GgmlOvDecoder::dump_cgraph(cgraph, filename);
