@@ -11,6 +11,7 @@
 #include <openvino/op/convert.hpp>
 #include <openvino/op/cos.hpp>
 #include <openvino/op/divide.hpp>
+#include <openvino/op/slice.hpp>
 #include <openvino/op/gather.hpp>
 #include <openvino/op/maximum.hpp>
 #include <openvino/op/multiply.hpp>
@@ -193,6 +194,16 @@ std::pair<ov::Output<Node>, ov::Output<Node>> make_sin_cos(int32_t * rope_params
                 std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{1, 1, 1, factor.size()}, factor);
         }
         if (rope_freqs_weight) {
+            // ggml kernels read only the first n_dims/2 freq factors; slice oversized tensors (e.g. Gemma)
+            auto rf_pshape = rope_freqs_weight->get_output_partial_shape(0);
+            if (rf_pshape.is_static() && rf_pshape.rank().get_length() >= 1 &&
+                (size_t) rf_pshape[rf_pshape.rank().get_length() - 1].get_length() > n_dims_half) {
+                auto rf_start = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
+                auto rf_stop = ov::op::v0::Constant::create(ov::element::i64, {1}, {(int64_t) n_dims_half});
+                auto rf_step = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
+                auto rf_axes = ov::op::v0::Constant::create(ov::element::i64, {1}, {-1});
+                rope_freqs_weight = std::make_shared<ov::op::v8::Slice>(rope_freqs_weight, rf_start, rf_stop, rf_step, rf_axes);
+            }
             freq_factors = std::make_shared<ov::op::v1::Divide>(freq_factors, rope_freqs_weight);
         }
 

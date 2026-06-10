@@ -47,10 +47,16 @@ OutputVector translate_rope(const NodeContext & context) {
 
     Output<Node> cos_theta_node;
     Output<Node> sin_theta_node;
+    bool use_shared_sin_cos = false;
     if (context.has_input("rope_cos")) {
         cos_theta_node = context.get_input("rope_cos");
         sin_theta_node = context.get_input("rope_sin");
-    } else {
+        // shared sin/cos is sized for one n_dims; some models (e.g. Gemma) mix rope widths
+        const auto & cos_pshape = cos_theta_node.get_partial_shape();
+        const auto & cos_last_dim = cos_pshape[cos_pshape.rank().get_length() - 1];
+        use_shared_sin_cos = cos_last_dim.is_static() && cos_last_dim.get_length() == (int64_t) (op_params[1] / 2);
+    }
+    if (!use_shared_sin_cos) {
         auto inp_pos = context.get_input(1).get_node_shared_ptr();
         std::shared_ptr<ov::Node> rope_freqs_weight;
         if (context.get_input_size() == 3) {
@@ -105,6 +111,20 @@ OutputVector translate_rope(const NodeContext & context) {
             ov::element::i64, {4}, std::vector<int64_t>{1, -1, (int64_t) output_shape[2], (int64_t) output_shape[3]});
         res = std::make_shared<ov::op::v1::Reshape>(stack, data_shape, false);
     } else if (mode == TYPE_NEOX) {
+        // partial rotary (e.g. Gemma): rotate first n_dims dims, pass the rest through
+        const int64_t n_dims = op_params[1];
+        auto data_pshape = data_node->get_output_partial_shape(0);
+        auto head_dim = data_pshape[data_pshape.rank().get_length() - 1];
+        std::shared_ptr<ov::Node> pass_node;
+        if (head_dim.is_static() && head_dim.get_length() > n_dims) {
+            auto rot_zero = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
+            auto rot_end = ov::op::v0::Constant::create(ov::element::i64, {1}, {n_dims});
+            auto full_end = ov::op::v0::Constant::create(ov::element::i64, {1}, {head_dim.get_length()});
+            auto rot_step = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
+            auto rot_axes = ov::op::v0::Constant::create(ov::element::i64, {1}, {-1});
+            pass_node = std::make_shared<ov::op::v8::Slice>(data_node, rot_end, full_end, rot_step, rot_axes);
+            data_node = std::make_shared<ov::op::v8::Slice>(data_node, rot_zero, rot_end, rot_step, rot_axes);
+        }
         auto data_split = std::make_shared<ov::op::v1::Split>(
             data_node, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {-1}), 2);
         Output<Node> slice_data_node_0 = data_split->outputs()[0];
@@ -119,6 +139,9 @@ OutputVector translate_rope(const NodeContext & context) {
             std::make_shared<ov::op::v1::Multiply>(slice_data_node_1, cos_theta_node));
 
         res = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{first_half_node, second_half_node}, -1);
+        if (pass_node) {
+            res = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{res, pass_node}, -1);
+        }
     } else if (mode == TYPE_IMROPE) {
         int64_t n_dims = data_node->get_shape()[3];
         auto cos_sin_shape = std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{4}, std::vector<int64_t>{1,-1,1,(n_dims >> 1)});
