@@ -115,6 +115,19 @@ ov::Tensor create_ov_output_tensor(std::shared_ptr<GgmlOvDecoder> ggml_decoder,
         output_shape = ggml_decoder->get_shape(ggml_tensor);
     }
 
+    bool has_zero_dim = false;
+    for (auto & d : output_shape) {
+        if (d == 0) {
+            d = 1;
+            has_zero_dim = true;
+        }
+    }
+    if (has_zero_dim) {
+        // ubatch with no requested outputs (e.g. llama-server mid-prompt): the plugin still
+        // needs a full-size buffer; llama.cpp reads nothing back, so use a scratch tensor
+        return ov::Tensor(output_type, output_shape);
+    }
+
     ov::Tensor output_tensor(output_type, output_shape, ggml_tensor->data);
     return output_tensor;
 }
@@ -172,7 +185,8 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, std::shared_ptr<
         }
         if (cache_hit) {
             old_m_params = ggml_decoder->get_model_params();
-            cache_hit = old_m_params.can_reuse_dynamically(m_params);
+            cache_hit = old_m_params.can_reuse_dynamically(m_params) &&
+                        c_params.token_len_per_seq <= entry->converted_token_len;
         }
 
         if (cache_hit) {
@@ -192,6 +206,12 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, std::shared_ptr<
                 const auto * inp_pos = get_inp_pos_tensor(cgraph);
                 int32_t * pos_data = (int32_t *) inp_pos->data;
                 auto pos_shape = ggml_decoder->get_shape(inp_pos);
+                if (getenv("GGML_OPENVINO_STATE_TRACE")) {
+                    const char * br = pos_data[0] == 0 ? "RESET" :
+                                      (r_ctx->stateful_kv_size == (size_t) pos_data[0] ? "GROW" : "REWIND");
+                    fprintf(stderr, "[state] pos=%d n_tok=%ld kv_size=%zu -> %s\n", pos_data[0],
+                            (long) pos_shape[3], r_ctx->stateful_kv_size, br);
+                }
                 if (pos_data[0] == 0) {
                     infer_request->reset_state();
                     r_ctx->stateful_kv_size = pos_shape[3];
@@ -234,8 +254,13 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, std::shared_ptr<
             conversion_end_time = decoder_end_time;
             compile_end_time = decoder_end_time;
         } else {
+            std::shared_ptr<ov::InferRequest> old_infer_request;
             {
                 std::lock_guard<std::mutex> map_lock(r_ctx->ctx_mutex);
+                auto old_it = r_ctx->infer_request_cache.find(key);
+                if (old_it != r_ctx->infer_request_cache.end()) {
+                    old_infer_request = old_it->second;
+                }
                 r_ctx->infer_request_cache.erase(key);
             }
 
@@ -267,6 +292,26 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, std::shared_ptr<
             compile_end_time = ggml_time_us();
             infer_request = std::make_shared<ov::InferRequest>(compiled_model.create_infer_request());
             entry->ptr = ggml_decoder;
+            entry->converted_token_len = c_params.token_len_per_seq;
+
+            // reconversion mid-sequence (e.g. a larger prompt chunk): carry KV states over
+            if (stateful && old_infer_request) {
+                std::map<std::string, ov::Tensor> old_states;
+                for (auto & s : old_infer_request->query_state()) {
+                    auto t = s.get_state();
+                    if (t.get_size() > 0) {
+                        old_states[s.get_name()] = t;
+                    }
+                }
+                if (!old_states.empty()) {
+                    for (auto & s : infer_request->query_state()) {
+                        auto it = old_states.find(s.get_name());
+                        if (it != old_states.end()) {
+                            s.set_state(it->second);
+                        }
+                    }
+                }
+            }
 
             std::vector<std::string> ov_input_names;
             std::vector<std::string> ov_output_names;
@@ -287,7 +332,9 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, std::shared_ptr<
             if (stateful) {
                 const auto * inp_pos = get_inp_pos_tensor(cgraph);
                 auto pos_shape = ggml_decoder->get_shape(inp_pos);
-                r_ctx->stateful_kv_size = pos_shape[3];
+                int32_t * pos_data = (int32_t *) inp_pos->data;
+                // mid-sequence reconversion continues from carried-over states
+                r_ctx->stateful_kv_size = (size_t) pos_data[0] + pos_shape[3];
                 const auto kv_param_res_names = ggml_decoder->get_kv_param_res_names();
                 for (const auto& pair : kv_param_res_names) {
                     r_ctx->kv_state_input_name_map[pair.first+pair.second] = pair.first;
@@ -545,22 +592,78 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, std::shared_ptr<o
         }
         infer_end_time = ggml_time_us();
     } else {
-        for (size_t i = 0; i < ov_input_names_local.size(); i++) {
-            auto param_name = ov_input_names_local[i];
-            auto input_tensor = get_ov_input_tensor_static_decode(ggml_decoder, param_name);
-            infer_request->set_input_tensor(i, input_tensor);
+        // bind-once: tensors bound to this request stay bound; only refresh changing values in place
+        struct static_bind_cache {
+            std::vector<ov::Tensor> in_tensors;
+            std::vector<const void *> in_src;
+            std::vector<void *> out_src;
+            bool bound = false;
+        };
+        static std::mutex bind_mutex;
+        static std::map<void *, static_bind_cache> bind_caches;
+        static_bind_cache * bc;
+        {
+            std::lock_guard<std::mutex> bl(bind_mutex);
+            bc = &bind_caches[infer_request.get()];
+        }
 
-            if (getenv("GGML_OPENVINO_DEBUG_INPUT")) {
-                const auto input_tensor = infer_request->get_input_tensor(i);
-                print_input_tensor_info(param_name, input_tensor);
+        const bool full_bind = !bc->bound || getenv("GGML_OPENVINO_NO_BIND_ONCE");
+        if (full_bind) {
+            bc->in_tensors.clear();
+            bc->in_src.clear();
+            for (size_t i = 0; i < ov_input_names_local.size(); i++) {
+                auto param_name = ov_input_names_local[i];
+                auto input_tensor = get_ov_input_tensor_static_decode(ggml_decoder, param_name);
+                infer_request->set_input_tensor(i, input_tensor);
+                bc->in_tensors.push_back(input_tensor);
+                bc->in_src.push_back(ggml_decoder->get_input_ggml_tensor(param_name)->data);
+
+                if (getenv("GGML_OPENVINO_DEBUG_INPUT")) {
+                    const auto t = infer_request->get_input_tensor(i);
+                    print_input_tensor_info(param_name, t);
+                }
+            }
+        } else {
+            for (size_t i = 0; i < ov_input_names_local.size(); i++) {
+                auto param_name = ov_input_names_local[i];
+                const auto * ggml_tensor = ggml_decoder->get_input_ggml_tensor(param_name);
+                const auto * op = ggml_decoder->get_tensor_used_op(ggml_tensor);
+                if (GgmlOvDecoder::is_inp_tok(ggml_tensor, op) || GgmlOvDecoder::is_inp_pos(ggml_tensor, op) ||
+                    GgmlOvDecoder::is_kv_idx(ggml_tensor, op) || GgmlOvDecoder::is_output_idx(ggml_tensor, op) ||
+                    GgmlOvDecoder::is_inp_mask(ggml_tensor, op)) {
+                    // changing value: regenerate into the already-bound tensor's buffer
+                    auto fresh = get_ov_input_tensor_static_decode(ggml_decoder, param_name);
+                    GGML_ASSERT(fresh.get_byte_size() == bc->in_tensors[i].get_byte_size());
+                    memcpy(bc->in_tensors[i].data(), fresh.data(), fresh.get_byte_size());
+                } else if (ggml_tensor->data != bc->in_src[i]) {
+                    // source moved (shouldn't happen with graph reuse) — rebind defensively
+                    auto input_tensor = get_ov_input_tensor_static_decode(ggml_decoder, param_name);
+                    infer_request->set_input_tensor(i, input_tensor);
+                    bc->in_tensors[i] = input_tensor;
+                    bc->in_src[i] = ggml_tensor->data;
+                }
             }
         }
 
         int64_t bind_end_time = ggml_time_us();
-        for (size_t i = 0; i < ov_output_names_local.size(); i++) {
-            auto * ggml_tensor = ggml_decoder->get_model_outputs().at(ov_output_names_local[i]);
-            auto output_tensor = create_ov_output_tensor(ggml_decoder, infer_request, i, ggml_tensor);
-            infer_request->set_output_tensor(i, output_tensor);
+        if (full_bind) {
+            bc->out_src.clear();
+            for (size_t i = 0; i < ov_output_names_local.size(); i++) {
+                auto * ggml_tensor = ggml_decoder->get_model_outputs().at(ov_output_names_local[i]);
+                auto output_tensor = create_ov_output_tensor(ggml_decoder, infer_request, i, ggml_tensor);
+                infer_request->set_output_tensor(i, output_tensor);
+                bc->out_src.push_back(ggml_tensor->data);
+            }
+            bc->bound = true;
+        } else {
+            for (size_t i = 0; i < ov_output_names_local.size(); i++) {
+                auto * ggml_tensor = ggml_decoder->get_model_outputs().at(ov_output_names_local[i]);
+                if (ggml_tensor->data != bc->out_src[i]) {
+                    auto output_tensor = create_ov_output_tensor(ggml_decoder, infer_request, i, ggml_tensor);
+                    infer_request->set_output_tensor(i, output_tensor);
+                    bc->out_src[i] = ggml_tensor->data;
+                }
+            }
         }
         int64_t outbind_end_time = ggml_time_us();
 

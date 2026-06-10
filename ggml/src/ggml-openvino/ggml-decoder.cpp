@@ -414,6 +414,14 @@ ov::PartialShape GgmlOvDecoder::get_graph_input_shape(const ggml_tensor * op, co
 
     } else {
         input_shape = ov::PartialShape{get_shape(input)};
+        if (!m_is_static) {
+            // zero-sized dims (llama-server empty-logits batches) must not be static-baked into cached models
+            for (size_t i = 0; i < input_shape.size(); i++) {
+                if (input_shape[i].is_static() && input_shape[i].get_length() == 0) {
+                    input_shape[i] = ov::Dimension::dynamic();
+                }
+            }
+        }
     }
     return input_shape;
 }

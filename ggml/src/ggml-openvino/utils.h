@@ -47,6 +47,9 @@ struct decoder_runtime_ctx {
     decoder_runtime_ctx(std::shared_ptr<std::mutex> mutex) : mutex(std::move(mutex)) {}
     std::shared_ptr<std::mutex> mutex;
     std::shared_ptr<GgmlOvDecoder> ptr;
+    // n_tok the cached model was converted from; reuse is only safe for chunks <= this
+    // (1-token cgraphs are structurally different and bake smaller shapes)
+    int converted_token_len = -1;
 };
 
 struct ov_runtime_context {
