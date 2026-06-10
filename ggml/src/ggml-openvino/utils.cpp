@@ -8,6 +8,8 @@
 #include "openvino/input_model.h"
 
 #include <algorithm>
+#include <chrono>
+#include <map>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
@@ -363,7 +365,10 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, std::shared_ptr<o
     static auto is_static = true;
     static auto stateful = false;
     static auto prefill_chunk_size = get_prefill_chunk_size();
-    const auto & config = ggml_openvino_get_compile_config();
+    auto config = ggml_openvino_get_compile_config();
+    if (getenv("GGML_OPENVINO_KERNEL_PROFILING")) {
+        config.insert(ov::enable_profiling(true));
+    }
 
     if (is_naive(cgraph)) {
         return naive_compute(cgraph, core, device, config);
@@ -551,14 +556,43 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, std::shared_ptr<o
             }
         }
 
+        int64_t bind_end_time = ggml_time_us();
         for (size_t i = 0; i < ov_output_names_local.size(); i++) {
             auto * ggml_tensor = ggml_decoder->get_model_outputs().at(ov_output_names_local[i]);
             auto output_tensor = create_ov_output_tensor(ggml_decoder, infer_request, i, ggml_tensor);
             infer_request->set_output_tensor(i, output_tensor);
         }
+        int64_t outbind_end_time = ggml_time_us();
 
         infer_request->infer();
         infer_end_time = ggml_time_us();
+        if (getenv("GGML_OPENVINO_PROFILING")) {
+            fprintf(stderr, "[ov-step-static] decode=%ld inbind=%ld outbind=%ld infer=%ld us (n_inputs=%zu)\n",
+                    (long) (decoder_end_time - start_time), (long) (bind_end_time - compile_end_time),
+                    (long) (outbind_end_time - bind_end_time), (long) (infer_end_time - outbind_end_time),
+                    ov_input_names_local.size());
+        }
+        if (getenv("GGML_OPENVINO_KERNEL_PROFILING")) {
+            static int prof_count = 0;
+            if (prof_count++ == 3) {  // one representative step
+                auto infos = infer_request->get_profiling_info();
+                std::map<std::string, std::pair<int64_t, int>> agg;  // type -> {us, count}
+                int64_t total = 0;
+                for (const auto & pi : infos) {
+                    auto us = std::chrono::duration_cast<std::chrono::microseconds>(pi.real_time).count();
+                    agg[pi.node_type].first += us;
+                    agg[pi.node_type].second += 1;
+                    total += us;
+                }
+                std::vector<std::pair<std::string, std::pair<int64_t, int>>> v(agg.begin(), agg.end());
+                std::sort(v.begin(), v.end(), [](auto & a, auto & b) { return a.second.first > b.second.first; });
+                fprintf(stderr, "[ov-kernels] total=%ld us over %zu prims\n", (long) total, infos.size());
+                for (size_t i = 0; i < std::min(v.size(), (size_t) 15); i++) {
+                    fprintf(stderr, "[ov-kernels]   %-28s %8ld us  x%d\n", v[i].first.c_str(),
+                            (long) v[i].second.first, v[i].second.second);
+                }
+            }
+        }
 
         if (getenv("GGML_OPENVINO_DEBUG_OUTPUT")) {
             for (size_t i = 0; i < ov_output_names_local.size(); i++) {
