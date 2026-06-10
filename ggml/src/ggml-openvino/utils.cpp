@@ -83,7 +83,7 @@ enum ggml_status ov_graph_compute(ggml_cgraph * cgraph, ggml_backend_t backend) 
             GgmlOvDecoder::dump_cgraph(cgraph, filename);
         }
 
-        const auto is_static = ggml_openvino_is_npu();
+        const auto is_static = ggml_openvino_is_npu() || getenv("GGML_OPENVINO_STATIC") != nullptr;
 
         GGML_ASSERT(ctx->runtime_context != nullptr);
         std::shared_ptr<ov_runtime_context> r_ctx = std::static_pointer_cast<ov_runtime_context>(ctx->runtime_context);
@@ -317,8 +317,15 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, std::shared_ptr<
             infer_request->set_output_tensor(i, output_tensor);
         }
 
+        int64_t bind_end_time = ggml_time_us();
         infer_request->infer();
         infer_end_time = ggml_time_us();
+        if (getenv("GGML_OPENVINO_PROFILING")) {
+            // per-step breakdown to stderr: bookkeeping | io-bind | infer (us)
+            fprintf(stderr, "[ov-step] decode=%ld bind=%ld infer=%ld us\n",
+                    (long) (decoder_end_time - start_time), (long) (bind_end_time - compile_end_time),
+                    (long) (infer_end_time - bind_end_time));
+        }
 
         if (getenv("GGML_OPENVINO_DEBUG_OUTPUT")) {
             for (size_t i = 0; i < ov_output_names.size(); i++) {
