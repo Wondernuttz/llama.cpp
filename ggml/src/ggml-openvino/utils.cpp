@@ -214,13 +214,17 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, std::shared_ptr<
                            state_tensor = kv_tensor;
                            state_tensor_shape = state_tensor.get_shape();
                         }
+                        // NOTE: truncating every state to one absolute pos assumes full-size caches (--swa-full)
                         ov::Coordinate begin = {0, 0, 0, 0};
                         ov::Coordinate end = {state_tensor_shape[0], static_cast<uint32_t>(pos_data[0]),
                                               state_tensor_shape[2], state_tensor_shape[3]};
-                        ov::Tensor new_state_tensor(state_tensor, begin, end);
+                        ov::Tensor roi(state_tensor, begin, end);
+                        // materialize the ROI: set_state with a view of the state's own buffer aliases src/dst
+                        ov::Tensor new_state_tensor(roi.get_element_type(), roi.get_shape());
+                        roi.copy_to(new_state_tensor);
                         state.set_state(new_state_tensor);
                     }
-                    r_ctx->stateful_kv_size = pos_data[0] + 1;
+                    r_ctx->stateful_kv_size = pos_data[0] + pos_shape[3];
                 }
             }
 
