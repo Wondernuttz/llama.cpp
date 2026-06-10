@@ -126,6 +126,10 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, std::shared_ptr<
 
         if (cache_hit) {
             ggml_decoder = entry->ptr;
+            // entry holds a null decoder if a previous conversion attempt failed
+            cache_hit = ggml_decoder != nullptr;
+        }
+        if (cache_hit) {
             old_m_params = ggml_decoder->get_model_params();
             cache_hit = old_m_params.can_reuse_dynamically(m_params);
         }
