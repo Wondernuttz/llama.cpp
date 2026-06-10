@@ -21,6 +21,10 @@ struct ModelParams {
     int n_heads = -1;
     int n_heads_kv = -1;
     int head_size = -1;
+    std::map<int, int> n_heads_by_layer;
+    std::map<int, int> n_heads_kv_by_layer;
+    std::map<int, int> head_size_k_by_layer;
+    std::map<int, int> head_size_v_by_layer;
     int32_t rope_params[15];
     std::vector<int> swa_layers;
 

@@ -276,11 +276,6 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
         auto * node = cgraph->nodes[i];
         std::string name = std::string(node->name);
         if (node->op == GGML_OP_FLASH_ATTN_EXT) {
-            model_params.n_heads = node->src[0]->ne[2];
-            model_params.n_heads_kv = node->src[1]->ne[2];
-            model_params.head_size = node->src[0]->ne[0];
-            compute_params.input_len = node->src[0]->ne[1];
-
             auto * cache_k_perm = node->src[1];
             if (cache_k_perm->op == GGML_OP_CPY) {
                 cache_k_perm = cache_k_perm->src[0];
@@ -294,14 +289,33 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
             auto * mask = node->src[3];
             std::string mask_name(mask->name);
 
-            model_params.kv_buffer_ctx_id = ggml_backend_openvino_buffer_get_ctx_id(cache_k->buffer);
+            // per-layer geometry: models like Gemma 4 mix head sizes across layers
+            model_params.n_heads_by_layer[layer] = node->src[0]->ne[2];
+            model_params.n_heads_kv_by_layer[layer] = node->src[1]->ne[2];
+            model_params.head_size_k_by_layer[layer] = node->src[1]->ne[0];
+            model_params.head_size_v_by_layer[layer] = node->src[2]->ne[0];
             if (mask_name.find("swa") != std::string::npos) {
-                model_params.swa_layers.push_back(layer);
+                if (std::find(model_params.swa_layers.begin(), model_params.swa_layers.end(), layer) ==
+                    model_params.swa_layers.end()) {
+                    model_params.swa_layers.push_back(layer);
+                }
                 model_params.ctx_per_seq_swa = cache_k->ne[1];
+                compute_params.attention_size_swa = mask->ne[0];
             } else {
                 model_params.ctx_per_seq = cache_k->ne[1];
                 model_params.n_seq = cache_k->ne[2];
+                compute_params.attention_size = mask->ne[0];
             }
+
+            if (model_params.head_size > 0) {
+                continue;
+            }
+            model_params.n_heads = node->src[0]->ne[2];
+            model_params.n_heads_kv = node->src[1]->ne[2];
+            model_params.head_size = node->src[0]->ne[0];
+            compute_params.input_len = node->src[0]->ne[1];
+
+            model_params.kv_buffer_ctx_id = ggml_backend_openvino_buffer_get_ctx_id(cache_k->buffer);
 
             compute_params.n_seq_active = mask->ne[3];
             auto seq_size = cache_k->ne[0] * cache_k->ne[1] * ggml_type_size(cache_k->type);
@@ -310,19 +324,14 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
             compute_params.seq_active_start = offset / seq_size;
             compute_params.token_len_per_seq = node->ne[2];
 
-            if (mask_name.find("swa") != std::string::npos) {
-                compute_params.attention_size_swa = mask->ne[0];
-            } else {
-                compute_params.attention_size = mask->ne[0];
-            }
             if (is_static) {
                 compute_params.attention_size = model_params.ctx_per_seq;
                 compute_params.attention_size_swa = model_params.ctx_per_seq_swa;
                 compute_params.token_len_per_seq = 1;
             }
-            break;
+            continue;
         }
-        if (node->op == GGML_OP_ROPE) {
+        if (node->op == GGML_OP_ROPE && model_params.head_size < 0) {
             memcpy(model_params.rope_params, node->op_params, sizeof(int32_t) * 15);
         }
     }
@@ -378,12 +387,24 @@ ov::PartialShape GgmlOvDecoder::get_graph_input_shape(const ggml_tensor * op, co
         }
         if (is_stateful()) {
             // Convert stateless KV cache layout [1, 1, seq, n_heads_kv * head_size]
-            // to stateful layout [1, seq, n_heads_kv, head_size].
+            // to stateful layout [1, seq, n_heads_kv, head_size] using this layer's geometry.
+            std::string cache_name(input->name);
+            int layer = extract_layer_from_name(cache_name);
+            int hkv = m_model_params.n_heads_kv;
+            int hs = m_model_params.head_size;
+            if (auto it = m_model_params.n_heads_kv_by_layer.find(layer);
+                it != m_model_params.n_heads_kv_by_layer.end()) {
+                hkv = it->second;
+            }
+            const auto & hs_map = cache_name.find("cache_v") != std::string::npos ?
+                                      m_model_params.head_size_v_by_layer :
+                                      m_model_params.head_size_k_by_layer;
+            if (auto it = hs_map.find(layer); it != hs_map.end()) {
+                hs = it->second;
+            }
             assert(input_shape.size() == 4 && input_shape[0] == 1 && input_shape[1] == 1 &&
-                   input_shape[2].is_dynamic() &&
-                   input_shape[3] == (m_model_params.n_heads_kv * m_model_params.head_size));
-            input_shape = {input_shape[0], ov::Dimension::dynamic(), m_model_params.n_heads_kv,
-                           m_model_params.head_size};
+                   input_shape[2].is_dynamic() && input_shape[3] == hkv * hs);
+            input_shape = {input_shape[0], ov::Dimension::dynamic(), hkv, hs};
         }
 
     } else if (is_kv_idx(input, op)) {

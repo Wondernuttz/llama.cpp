@@ -74,8 +74,9 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
 
     auto q_shape = context.get_input_shape(0).to_shape();
     auto k_shape = context.get_input_shape(1).to_shape();
-    k = tile_kv(q_shape[1], k_shape[1], q_shape[3], k);
-    v = tile_kv(q_shape[1], k_shape[1], q_shape[3], v);
+    auto v_shape = context.get_input_shape(2).to_shape();
+    k = tile_kv(q_shape[1], k_shape[1], k_shape[3], k);
+    v = tile_kv(q_shape[1], v_shape[1], v_shape[3], v);
 
     auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(q, k, v, mask_sliced, scale_node, false);
     res = std::make_shared<ov::op::v1::Transpose>(sdpa,
