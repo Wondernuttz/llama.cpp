@@ -1,13 +1,18 @@
 # Gemma 4 on the llama.cpp OpenVINO backend — status
 
-Working branch for getting the Gemma 4 family running on the new OpenVINO
-backend (`-DGGML_OPENVINO=ON`), targeting Intel Arc Pro B70 (Battlemage, 32GB).
-Goal: serve dense Gemma 4 Q4 models (including QAT drops) with OpenVINO's
-prefill performance instead of SYCL's.
+Working notes for getting the Gemma 4 family running on the llama.cpp OpenVINO
+backend (`-DGGML_OPENVINO=ON`) on Intel Arc Pro B70 (Battlemage, 32GB), Linux,
+OpenVINO 2026.2. This is experimental, single-machine validation. It is not
+production-ready; see "Known broken" below before drawing conclusions.
+
+Branches:
+- `gemma4-openvino` — core fixes (rope, masks, per-layer geometry, mmap loading)
+- `static-gpu` — everything above plus llama-server fixes, profiling tooling,
+  and an experimental static-shape-on-GPU mode
 
 ## Why bother
 
-Same card, same GGUF (Qwen3-8B Q4_K_M, `-fa 1`), measured head to head:
+Same card, same GGUF (Qwen3-8B Q4_K_M, `-fa 1`), llama-bench head to head:
 
 | test   | OpenVINO backend | SYCL (tuned master + AOT) | ratio |
 |--------|------------------:|--------------------------:|------:|
@@ -15,87 +20,108 @@ Same card, same GGUF (Qwen3-8B Q4_K_M, `-fa 1`), measured head to head:
 | pp2048 | 5423 t/s          | 1816 t/s                  | 3.0x  |
 | tg128  | 75.1 t/s          | 77.2 t/s                  | ~1.0x |
 
-Prefill is 2.4–3x faster and barely degrades with depth. Decode is
-bandwidth-bound and unchanged, as expected. For prompt-heavy workloads
-(long context, RAG, game-NPC serving) this is the difference between
-~10s and ~3.5s to first token on a 31B model.
+Prefill is the win. Decode is bandwidth-bound and roughly unchanged on models
+the backend already handles well.
 
-## What this branch fixes (all verified)
+## Measured Gemma 4 results (conditions matter — read them)
 
-Upstream's OpenVINO backend validates against full-attention models with one
-global attention geometry (Llama 3.x, Qwen3 dense, Phi-3, Mistral). Gemma 4
-breaks several of its assumptions. Three commits:
+| measurement | number | conditions |
+|---|---|---|
+| 12B pp512 | 3042 t/s | llama-bench, stateful, warm graphs |
+| 31B heretic pp512 | 1253 t/s | llama-bench, stateful, warm (SYCL same model: 575) |
+| 12B decode | 13.2 t/s | llama-completion, stateful, warm, short prompt |
+| 31B decode | 13.7 t/s | llama-completion, stateful, warm, short prompt |
+| 12B decode via llama-server | 15.6 t/s | stateful, warm, short prompt, checkpoints off |
+| 12B prefill via llama-server | 73 t/s small / 478 t/s large prompt | STATELESS mode (see below) |
 
-1. **RoPE translation fixes** (`openvino/utils.cpp`, `openvino/op/rope.cpp`)
-   - `rope_freqs.weight` can carry more entries than `n_dims/2` (Gemma ships
-     256, ggml kernels read 128) → slice before the divide.
-   - Partial rotary support in NEOX mode: rotate the first `n_dims` dims,
-     pass the tail through (matches ggml kernel semantics).
-   - The graph-wide shared `rope_sin`/`rope_cos` pair is sized for one
-     `n_dims`; Gemma 4 mixes 256- and 512-wide ropes in one graph → only
-     reuse the shared pair when the width matches, else build per-node.
+The fast numbers above are stateful mode. **Stateful mode currently corrupts
+output on large multi-chunk prompts** (see Known broken), so for real
+workloads only the much slower stateless numbers apply today. Do not quote
+the headline numbers without this caveat.
 
-2. **Crash fix** (`utils.cpp`): a failed graph conversion left a null decoder
-   in the cache; the next compute call dereferenced it (SIGSEGV). Null is now
-   treated as a cache miss.
+## What works
 
-3. **Per-layer attention geometry** (`ggml-decoder.{h,cpp}`,
-   `openvino/op/flash_attn_ext.cpp`): Gemma 4 mixes attention geometries
-   across layers (most layers 256-wide heads, some 512-wide Q/K with 256-wide
-   V). The decoder assumed one global head size; the stateful KV-cache
-   reshape silently corrupted layout because `16 heads x 512 == 32 x 256`.
-   Now `n_heads`, `n_heads_kv`, `head_size_k`, `head_size_v` are collected
-   per layer from every flash-attn node, SDPA tiles K and V with their own
-   widths (dk != dv), and all SWA layers are recorded instead of just the
-   first one found.
+- 12B and 31B dense Gemma 4 Q4_K_M load and generate correct output
+  (greedy-validated) in stateless mode at any tested prompt size, and in
+  stateful mode for short/medium single-chunk prompts.
+- 31B loads on a 30GB-RAM host via mmap weight loading (was OOM-impossible
+  before; still needs ~19GB anon for extracted weights + swap headroom for
+  compile transients).
+- llama-server serves the backend after the day-2 fixes (web UI + OpenAI API).
 
-**Validation:** dense Gemma 4 12B Q4_K_M produces correct, coherent output in
-stateless mode (first known run of any Gemma 4 on this backend). Qwen3-8B is
-unaffected by the patches (re-benched identical).
+## Fixes in these branches (all bisect-verified on hardware)
 
-## Current blockers
+Core (`gemma4-openvino`):
+1. RoPE: slice oversized `rope_freqs.weight`; per-node sin/cos when widths
+   mix; partial-rotary passthrough.
+2. iSWA mask name collision: llama.cpp names both attention masks
+   `attn_inp_kq_mask`; the name-keyed tensor map silently bound one mask to
+   all 48 FA nodes. Also silently corrupted long-context stateless output.
+3. Per-layer attention geometry: Gemma 4 mixes 8-head/256-wide and
+   1-head/512-wide KV layers; global reshapes "succeeded" with garbage.
+4. **RoPE rank normalization (the GPU hang):** stateful mode emitted rank-3
+   reshapes, making rotate-half multiplies rank-3 x rank-4 mixed-rank
+   broadcasts. intel_gpu's `generic_eltwise_ref` kernel hangs the GPU
+   (xe engine reset) on that pattern at half-width 256; half-width 128
+   happens to survive. Unsqueeze to rank-4 fixes it. Also fixes a latent
+   TYPE_NORMAL stateful interleave bug.
+5. mmap weight loading (`buffer_from_host_ptr` + a dedicated external buffer
+   type): raw weights stay file-backed instead of doubling into anon RAM.
+   Bit-identical greedy outputs vs `--no-mmap`; ~9x faster model loads.
+6. Stateful rewind: off-by-shape size update, ROI self-aliasing in
+   `set_state`.
 
-1. **Stateful execution faults on Gemma** (`CL_OUT_OF_RESOURCES` from
-   `clFinish`, sometimes a hang — racy). Stateless mode works but is
-   unusably slow by design (re-ships KV state every step). Qwen3-8B runs
-   stateful fine, so this is Gemma-specific — prime suspects are the state
-   plumbing in `update_io()` / `add_extra_inputs()` meeting Gemma's dual
-   cache groups (SWA + full) and per-layer head sizes. `--swa-full` does not
-   help. Next step: `GGML_OPENVINO_DUMP_IR` on Qwen-stateful vs
-   Gemma-stateful and diff the state shapes.
+llama-server support (`static-gpu`):
+7. TANH unary translation (Gemma logit softcap). Without it llama.cpp places
+   the entire 262k-vocab output layer on CPU: ~2s/token decode and ~22s
+   prompt processing through the server.
+8. Zero-size tensor handling: empty-logits ubatches sent zero-row tensors
+   that crashed or static-baked zero dims into cached compiled models
+   (three separate fixes: supports_op rejection, dynamic-dim baking,
+   scratch output tensors).
+9. Stateful graph reuse safety: a graph converted from an n-token cgraph
+   must not serve larger chunks (1-token cgraphs are structurally different;
+   larger-through-smaller corrupts or hangs). Reuse guard + KV state
+   carry-over across reconversion + size bookkeeping for mid-sequence
+   conversion.
+10. `--ctx-checkpoints 0` is required for usable stateful serving: SWA
+    checkpointing copies the full KV state per ubatch (~2s/token tax).
 
-2. **Host RAM blowup during conversion.** The backend copies weights into
-   anonymous host memory while building the OV graph (no mmap sharing). A
-   31B Q4 model needs ~20GB+ anon and gets OOM-killed on a 30GB box even at
-   `-c 1024 --no-warmup`. Scoped fix: implement `buffer_from_host_ptr` in
-   the backend's device API so llama.cpp's loader keeps weights file-backed.
-   (SYCL is unaffected — it streams from mmap without a conversion step.)
+## Known broken / open
 
-3. **MoE FFN translation is broken upstream** (independent of this branch):
-   shared-expert output `[1,1,T,H]` + routed-experts `[1,T,E,H]` fails to
-   broadcast — the experts dim is never reduced. Blocks all Gemma 4 A4B
-   variants. Attention layers of those models pass with this branch's
-   patches.
+- **Stateful + large multi-chunk prompts corrupts output** (e.g. 983-token
+  prompt split 512+471 → degenerate text). Survives every fix above,
+  including forcing the output layer to CPU f32 (tanh bisect). Suspected
+  interaction at the 512 chunk/SWA-window boundary. Reproducer: greedy
+  llama-completion with ~1000-token filler prompt. THIS IS THE GATE between
+  the headline numbers and real workloads.
+- **Stateless long-generation degradation at -c 16384**: coherent start,
+  progressive collapse into token loops. Not yet bisected (4K stateless on
+  the same workload was coherent). Park at -c 8192 or below.
+- **Decode is host-overhead-bound, not GPU-bound**: per-step kernel
+  profiling shows the GPU does ~23ms of work per 12B token while wall time
+  is 77-90ms; ~3400 primitives x ~20us host launch/sync each. Static shapes
+  alone do not fix this (measured). Fix direction: primitive-count
+  reduction (static+stateful states, rope consolidation). 31B GPU-bound
+  ceiling is ~24 t/s; don't expect more from this card.
+- **31B under llama-server OOMs during compile at -c 4096** (pinned GPU
+  staging pages exceed 30GB host RAM). Works under llama-completion at
+  -c 1024 with 24G extra swap. Compiled-blob caching (`ov::cache_dir`)
+  is the likely fix; untested.
+- **Static-shape mode on GPU** (`GGML_OPENVINO_STATIC=1`): generates
+  correctly after three fixes but is slower than dynamic (8.3 vs 13 t/s) —
+  same host-overhead disease, plus full-ctx attention per step. Experimental
+  only. NPU static path untested after these changes.
+- MoE variants (gemma4 A4B family): expert FFN translation unsupported
+  upstream; not addressed here.
+- Hybrid linear-attention models (cache_r recurrent buffers): unsupported.
 
-## In progress / next
+## Operational notes (B70 / xe driver)
 
-- Stateful-mode debugging (blocker 1) — the only gate between dense Gemma 4
-  and full-speed serving.
-- `buffer_from_host_ptr` for mmap-backed weights (blocker 2) — unblocks 31B
-  on 30GB-RAM hosts.
-- Upstream issue + PR once stateful is resolved.
-
-## Build / run notes (Linux, Arc dGPU)
-
-```sh
-source /path/to/openvino_2026.2/setupvars.sh
-cmake -B build-ov -DCMAKE_BUILD_TYPE=Release -DGGML_OPENVINO=ON -DLLAMA_CURL=OFF
-cmake --build build-ov --parallel
-```
-
-- Device selection: `GGML_OPENVINO_DEVICE=GPU.N` — note OpenVINO enumerates
-  the iGPU first on hybrid systems (GPU.0 = iGPU, dGPUs follow). Verify with
-  `ov::Core().get_available_devices()` before trusting an index.
-- `GGML_OPENVINO_STATEFUL_EXECUTION=1` is the fast path (and the recommended
-  GPU mode upstream) — currently broken for Gemma, see blocker 1.
-- Gemma chat templates need `--jinja`.
+- After any GPU kernel hang, the card stays wedged for single-digit minutes;
+  anything launched in that window gives bogus timings or false failures.
+  Gate every run on a trivial compile+infer sanity probe.
+- One GPU workload at a time. Concurrent compile/infer on the same card
+  produced wedges, D-state processes, and contaminated measurements.
+- llama.cpp's warmup is 2 tokens; it does not pre-bake realistic graph
+  shapes. Prime servers with a realistic-size request before real traffic.
